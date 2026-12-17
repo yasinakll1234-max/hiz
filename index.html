@@ -4,7 +4,7 @@
 <title>Hiz Olcer (tarayici)</title>
 <style>
 body{margin:0;background:#111;color:#eee;font:15px system-ui,sans-serif}
-#wrap{position:relative;width:100%;background:#000}
+#wrap{position:relative;width:100%;background:#000;margin:0 auto}
 video{width:100%;display:block}
 #ov{position:absolute;left:0;top:0;width:100%;height:100%;touch-action:none}
 .bar{padding:8px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
@@ -21,7 +21,6 @@ table{width:100%;border-collapse:collapse}td,th{padding:4px 8px;border-bottom:1p
   <button id="bCam" class="p">Kamerayi ac (canli)</button>
   <label>veya video: <input type="file" id="file" accept="video/*" style="width:auto"></label>
 </div>
-<div id="wrap"><video id="v" playsinline muted></video><canvas id="ov"></canvas><div id="speed">-- km/h</div></div>
 <div id="msg">Model yukleniyor...</div>
 <div class="bar" id="calBar" hidden>
   <b>Kalibrasyon:</b> goruntude 4 kosesine sirayla dokun (P1,P2,P3,P4)
@@ -35,6 +34,7 @@ table{width:100%;border-collapse:collapse}td,th{padding:4px 8px;border-bottom:1p
   <label>Video adimi <select id="step"><option value="0.0333">1/30 sn</option><option value="0.0167">1/60 sn</option><option value="0.05">1/20 sn</option></select></label>
   <span id="fps"></span>
 </div>
+<div id="wrap"><video id="v" playsinline muted></video><canvas id="ov"></canvas><div id="speed">-- km/h</div></div>
 <table id="tbl"></table>
 <script>
 //--PURE--
@@ -75,7 +75,9 @@ async function loadModel(){
 }
 loadModel();
 
-function sync(){ov.width=v.videoWidth;ov.height=v.videoHeight;$('calBar').hidden=false;$('runBar').hidden=false;state='cal';calPts=[];H=null;redraw();
+function fit(){if(!v.videoWidth)return;const ar=v.videoWidth/v.videoHeight;$('wrap').style.width=Math.min(window.innerWidth,0.5*window.innerHeight*ar)+'px';}
+addEventListener('resize',fit);
+function sync(){fit();ov.width=v.videoWidth;ov.height=v.videoHeight;$('calBar').hidden=false;$('runBar').hidden=false;state='cal';calPts=[];H=null;redraw();
   msg.textContent='Kalibrasyon: 4 kosesine P1,P2,P3,P4 sirasiyla dokun, metreleri yaz, "Kalibre et".';}
 $('bCam').onclick=async()=>{
   if(!navigator.mediaDevices){msg.textContent='Kamera icin HTTPS gerekli (http:// calismaz).';return;}
