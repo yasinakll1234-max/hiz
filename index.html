@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="tr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hiz Olcer (tarayici)</title>
+<style>
+body{margin:0;background:#111;color:#eee;font:15px system-ui,sans-serif}
+#wrap{position:relative;width:100%;background:#000}
+video{width:100%;display:block}
+#ov{position:absolute;left:0;top:0;width:100%;height:100%;touch-action:none}
+.bar{padding:8px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+button,select,input{font:inherit;padding:8px 10px;border-radius:8px;border:1px solid #444;background:#222;color:#eee}
+button.p{background:#0a7d3b;border-color:#0a7d3b}
+input[type=number]{width:70px}
+#speed{position:absolute;left:8px;top:8px;background:#000c;color:#0f0;font:700 40px system-ui;padding:4px 12px;border-radius:8px;pointer-events:none}
+#msg{padding:8px;color:#fc6;white-space:pre-line}
+table{width:100%;border-collapse:collapse}td,th{padding:4px 8px;border-bottom:1px solid #333;text-align:left}
+</style>
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
+</head><body>
+<div class="bar">
+  <button id="bCam" class="p">Kamerayi ac (canli)</button>
+  <label>veya video: <input type="file" id="file" accept="video/*" style="width:auto"></label>
+</div>
+<div id="wrap"><video id="v" playsinline muted></video><canvas id="ov"></canvas><div id="speed">-- km/h</div></div>
+<div id="msg">Model yukleniyor...</div>
+<div class="bar" id="calBar" hidden>
+  <b>Kalibrasyon:</b> goruntude 4 kosesine sirayla dokun (P1,P2,P3,P4)
+  <label>P1-P2 (m) <input id="W" type="number" step="0.01" value="3"></label>
+  <label>P1-P4 (m) <input id="L" type="number" step="0.01" value="7"></label>
+  <button id="bReset">Sifirla</button><button id="bCal" class="p">Kalibre et</button>
+</div>
+<div class="bar" id="runBar" hidden>
+  <button id="bStart" class="p">Olcumu baslat</button><button id="bStop">Durdur</button>
+  <button id="bCheck">Kontrol (2 noktaya dokun)</button>
+  <label>Video adimi <select id="step"><option value="0.0333">1/30 sn</option><option value="0.0167">1/60 sn</option><option value="0.05">1/20 sn</option></select></label>
+  <span id="fps"></span>
+</div>
+<table id="tbl"></table>
+<script>
+//--PURE--
+function solve8(A,b){const n=8;for(let i=0;i<n;i++){let p=i;for(let r=i+1;r<n;r++)if(Math.abs(A[r][i])>Math.abs(A[p][i]))p=r;[A[i],A[p]]=[A[p],A[i]];[b[i],b[p]]=[b[p],b[i]];for(let r=i+1;r<n;r++){const f=A[r][i]/A[i][i];for(let c=i;c<n;c++)A[r][c]-=f*A[i][c];b[r]-=f*b[i];}}
+ const x=new Array(n).fill(0);for(let i=n-1;i>=0;i--){let s=b[i];for(let c=i+1;c<n;c++)s-=A[i][c]*x[c];x[i]=s/A[i][i];}return x;}
+function homography(src,dst){const A=[],b=[];for(let i=0;i<4;i++){const[x,y]=src[i],[u,v]=dst[i];
+ A.push([x,y,1,0,0,0,-x*u,-y*u]);b.push(u);A.push([0,0,0,x,y,1,-x*v,-y*v]);b.push(v);}
+ const h=solve8(A,b);return [h[0],h[1],h[2],h[3],h[4],h[5],h[6],h[7],1];}
+function apply(H,x,y){const w=H[6]*x+H[7]*y+H[8];return [(H[0]*x+H[1]*y+H[2])/w,(H[3]*x+H[4]*y+H[5])/w];}
+function inv3(m){const[a,b,c,d,e,f,g,h,i]=m;const A=e*i-f*h,B=-(d*i-f*g),C=d*h-e*g,det=a*A+b*B+c*C;
+ return [A/det,-(b*i-c*h)/det,(b*f-c*e)/det,B/det,(a*i-c*g)/det,-(a*f-c*d)/det,C/det,-(a*h-b*g)/det,(a*e-b*d)/det];}
+function iou(a,b){const x1=Math.max(a.x1,b.x1),y1=Math.max(a.y1,b.y1),x2=Math.min(a.x2,b.x2),y2=Math.min(a.y2,b.y2);
+ const i=Math.max(0,x2-x1)*Math.max(0,y2-y1);const u=(a.x2-a.x1)*(a.y2-a.y1)+(b.x2-b.x1)*(b.y2-b.y1)-i;return u>0?i/u:0;}
+function nms(c,th=0.5){c.sort((a,b)=>b.s-a.s);const k=[];for(const d of c){if(k.every(q=>iou(q,d)<th))k.push(d);}return k;}
+function polyfit1(t,y){const n=t.length;let st=0,sy=0;for(let i=0;i<n;i++){st+=t[i];sy+=y[i];}const mt=st/n,my=sy/n;let num=0,den=0;
+ for(let i=0;i<n;i++){num+=(t[i]-mt)*(y[i]-my);den+=(t[i]-mt)**2;}const k=den>0?num/den:0;return [k,my-k*mt];}
+function fitSpeed(pts,minPts,minDist){if(pts.length<minPts)return null;const t=pts.map(p=>p[0]),x=pts.map(p=>p[1]),y=pts.map(p=>p[2]);
+ if(Math.max(...y)-Math.min(...y)<minDist)return null;const px=polyfit1(t,x),py=polyfit1(t,y);
+ let se=0;for(let i=0;i<t.length;i++){se+=(py[0]*t[i]+py[1]-y[i])**2;}let sx=0;for(let i=0;i<t.length;i++){sx+=(px[0]*t[i]+px[1]-x[i])**2;}
+ return {speed:Math.hypot(px[0],py[0])*3.6,rms:Math.sqrt(se/t.length+sx/t.length)};}
+//--END--
+
+const $=id=>document.getElementById(id);
+const v=$('v'),ov=$('ov'),ctx=ov.getContext('2d'),msg=$('msg');
+const S=320,CONF=0.35,CLS=[2,3,5,7],MARGIN=0.5,MIN_PTS=6;
+let session=null,inName,outName,mode=null,state='idle',calPts=[],chk=[],H=null,Hinv=null,W=3,L=7,running=false;
+let tracks=[],nextId=1,fpsEma=0;
+const off=document.createElement('canvas');off.width=off.height=S;const octx=off.getContext('2d',{willReadFrequently:true});
+
+async function loadModel(){
+  try{
+    ort.env.wasm.wasmPaths='https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
+    ort.env.wasm.numThreads=1;
+    session=await ort.InferenceSession.create('yolov8n.onnx',{executionProviders:['wasm']});
+    inName=session.inputNames[0];outName=session.outputNames[0];
+    msg.textContent='Model hazir. Kamerayi ac ya da video sec.';
+  }catch(e){msg.textContent='Model yuklenemedi (yolov8n.onnx bu klasorde mi?): '+e;}
+}
+loadModel();
+
+function sync(){ov.width=v.videoWidth;ov.height=v.videoHeight;$('calBar').hidden=false;$('runBar').hidden=false;state='cal';calPts=[];H=null;redraw();
+  msg.textContent='Kalibrasyon: 4 kosesine P1,P2,P3,P4 sirasiyla dokun, metreleri yaz, "Kalibre et".';}
+$('bCam').onclick=async()=>{
+  if(!navigator.mediaDevices){msg.textContent='Kamera icin HTTPS gerekli (http:// calismaz).';return;}
+  try{const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1280},height:{ideal:720},frameRate:{ideal:30}},audio:false});
+    mode='cam';v.srcObject=s;v.muted=true;await v.play();if(!v.videoWidth)await new Promise(r=>v.onloadedmetadata=r);sync();
+  }catch(e){msg.textContent='Kamera acilamadi: '+e;}};
+$('file').onchange=e=>{const f=e.target.files[0];if(!f)return;mode='file';v.srcObject=null;v.src=URL.createObjectURL(f)+'#t=0.001';v.preload='auto';
+  v.onloadeddata=()=>{v.pause();sync();};};
+
+function redraw(extra){
+  ctx.clearRect(0,0,ov.width,ov.height);const lw=Math.max(2,ov.width/300);ctx.lineWidth=lw;ctx.font=`bold ${lw*7}px sans-serif`;
+  calPts.forEach((p,i)=>{ctx.fillStyle='#f33';ctx.beginPath();ctx.arc(p[0],p[1],lw*2.5,0,7);ctx.fill();ctx.fillText('P'+(i+1),p[0]+lw*3,p[1]-lw*3);});
+  chk.forEach(p=>{ctx.fillStyle='#3f3';ctx.beginPath();ctx.arc(p[0],p[1],lw*2.5,0,7);ctx.fill();});
+  if(H){const c=[[0,0],[W,0],[W,L],[0,L]].map(m=>apply(Hinv,m[0],m[1]));ctx.strokeStyle='#fb0';ctx.beginPath();c.forEach((p,i)=>i?ctx.lineTo(p[0],p[1]):ctx.moveTo(p[0],p[1]));ctx.closePath();ctx.stroke();}
+  for(const tr of tracks){if(tr.gone)continue;const b=tr.box;ctx.strokeStyle=tr.inside?'#0f0':'#999';ctx.fillStyle=ctx.strokeStyle;
+    ctx.strokeRect(b.x1,b.y1,b.x2-b.x1,b.y2-b.y1);ctx.fillText('#'+tr.id+(tr.speed?' '+tr.speed.toFixed(0)+' km/h':''),b.x1,b.y1-lw*2);}
+}
+ov.addEventListener('pointerdown',e=>{const r=ov.getBoundingClientRect(),x=(e.clientX-r.left)*ov.width/r.width,y=(e.clientY-r.top)*ov.height/r.height;
+  if(state==='cal'&&calPts.length<4){calPts.push([x,y]);redraw();}
+  else if(state==='check'&&H){chk.push([x,y]);if(chk.length%2===0){const a=apply(H,...chk[chk.length-2]),b=apply(H,...chk[chk.length-1]);
+    msg.textContent='Programin hesapladigi mesafe: '+Math.hypot(a[0]-b[0],a[1]-b[1]).toFixed(2)+' m (mezurayla karsilastir). Yeni cift icin dokun.';}redraw();}});
+$('bReset').onclick=()=>{calPts=[];H=null;state='cal';redraw();};
+$('bCal').onclick=()=>{if(calPts.length<4){msg.textContent='Once 4 noktaya dokun.';return;}W=parseFloat($('W').value);L=parseFloat($('L').value);
+  H=homography(calPts,[[0,0],[W,0],[W,L],[0,L]]);Hinv=inv3(H);state='ready';redraw();msg.textContent='Kalibre edildi. Turuncu dortgen yerdeki isaretlere oturuyor mu? Kontrol icin "Kontrol" tusu, olcum icin "Olcumu baslat".';};
+$('bCheck').onclick=()=>{if(!H){msg.textContent='Once kalibre et.';return;}state='check';chk=[];msg.textContent='Yerde mezurayla olctugun bir mesafenin iki ucuna dokun.';};
+$('bStop').onclick=()=>{running=false;};
+
+function grab(){const vw=v.videoWidth,vh=v.videoHeight,r=Math.min(S/vw,S/vh),nw=Math.round(vw*r),nh=Math.round(vh*r),dx=Math.floor((S-nw)/2),dy=Math.floor((S-nh)/2);
+  octx.fillStyle='rgb(114,114,114)';octx.fillRect(0,0,S,S);octx.drawImage(v,dx,dy,nw,nh);
+  const d=octx.getImageData(0,0,S,S).data,n=S*S,a=new Float32Array(3*n);for(let i=0,j=0;i<n;i++,j+=4){a[i]=d[j]/255;a[n+i]=d[j+1]/255;a[2*n+i]=d[j+2]/255;}
+  return {a,r,dx,dy};}
+async function detect(g){const out=await session.run({[inName]:new ort.Tensor('float32',g.a,[1,3,S,S])});const o=out[outName],d=o.data,N=o.dims[2],c=[];
+  for(let i=0;i<N;i++){let best=0;for(const k of CLS){const s=d[(4+k)*N+i];if(s>best)best=s;}
+    if(best>CONF){const cx=d[i],cy=d[N+i],w=d[2*N+i],h=d[3*N+i];c.push({x1:(cx-w/2-g.dx)/g.r,y1:(cy-h/2-g.dy)/g.r,x2:(cx+w/2-g.dx)/g.r,y2:(cy+h/2-g.dy)/g.r,s:best});}}
+  return nms(c);}
+function update(dets,t){
+  const free=new Set(dets.map((_,i)=>i)),act=tracks.filter(x=>!x.gone),pairs=[];
+  act.forEach((tr,ti)=>dets.forEach((d,di)=>{const tw=tr.box.x2-tr.box.x1,dist=Math.hypot((d.x1+d.x2)/2-(tr.box.x1+tr.box.x2)/2,(d.y2-tr.box.y2));pairs.push([dist/tw,ti,di]);}));
+  pairs.sort((a,b)=>a[0]-b[0]);const usedT=new Set();
+  for(const [sc,ti,di] of pairs){if(sc>1.2||usedT.has(ti)||!free.has(di))continue;usedT.add(ti);free.delete(di);act[ti].box=dets[di];act[ti].lastT=t;act[ti].hit=true;}
+  for(const di of free){tracks.push({id:nextId++,box:dets[di],lastT:t,pts:[],speed:0,rms:0,hit:true,inside:false,gone:false});}
+  for(const tr of tracks){if(tr.gone)continue;if(t-tr.lastT>1.0){tr.gone=true;continue;}if(!tr.hit)continue;tr.hit=false;
+    const b=tr.box,[mx,my]=apply(H,(b.x1+b.x2)/2,b.y2);tr.inside=my>=-MARGIN&&my<=L+MARGIN;
+    if(tr.inside){tr.pts.push([t,mx,my]);const f=fitSpeed(tr.pts,MIN_PTS,Math.min(3,0.4*L));if(f){tr.speed=f.speed;tr.rms=f.rms;$('speed').textContent=f.speed.toFixed(0)+' km/h';}}}
+}
+function table(){let h='<tr><th>Arac</th><th>Hiz km/h</th><th>Fit hatasi m</th><th>Nokta</th></tr>';
+  for(const tr of tracks)if(tr.speed)h+=`<tr><td>#${tr.id}</td><td><b>${tr.speed.toFixed(1)}</b></td><td>${tr.rms.toFixed(2)}</td><td>${tr.pts.length}</td></tr>`;$('tbl').innerHTML=h;}
+async function proc(g,t){const t0=performance.now();const dets=await detect(g);update(dets,t);redraw();table();
+  const f=1000/(performance.now()-t0);fpsEma=fpsEma?0.8*fpsEma+0.2*f:f;$('fps').textContent='isleme '+fpsEma.toFixed(1)+' fps';}
+function nextFrame(){return new Promise(res=>{if('requestVideoFrameCallback' in v)v.requestVideoFrameCallback((now,meta)=>res({now,meta}));else requestAnimationFrame(now=>res({now,meta:{}}));});}
+function seek(t){return new Promise(res=>{if(Math.abs(v.currentTime-t)<1e-4)return res();const h=()=>{v.removeEventListener('seeked',h);res();};v.addEventListener('seeked',h);setTimeout(h,2000);v.currentTime=t;});}
+$('bStart').onclick=async()=>{
+  if(!H){msg.textContent='Once kalibre et.';return;}if(!session){msg.textContent='Model henuz yuklenmedi.';return;}
+  if(running)return;running=true;state='run';tracks=[];nextId=1;$('speed').textContent='-- km/h';msg.textContent='Olcum suruyor...';
+  if(mode==='cam'){while(running){const {now,meta}=await nextFrame();const g=grab(),t=(meta.captureTime??now)/1000;await proc(g,t);}}
+  else{const dt=parseFloat($('step').value);let t=0;while(running&&t<=v.duration){await seek(t);const g=grab();await proc(g,v.currentTime);t+=dt;msg.textContent='Isleniyor: '+t.toFixed(1)+' / '+v.duration.toFixed(1)+' sn';}}
+  running=false;state='ready';msg.textContent='Bitti. Sonuclar tabloda.';};
+</script></body></html>
